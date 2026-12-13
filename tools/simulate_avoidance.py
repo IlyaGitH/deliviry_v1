@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 
 import numpy as np
-from atsd_drive.road_logic import RoadNav, Roads
+from atsd_drive.road_logic import FollowCfg, RoadNav, Roads
 from atsd_drive.local_planner import LocalCfg, LocalPlanner, ScanSpace, advance, wrap
 
 
@@ -67,12 +67,18 @@ def collision(pose, segments, cfg):
 
 def scenarios():
     return {
+        'pivot_left': ([], (0.,0.,0.), (0.,6.)),
+        'pivot_right': ([], (0.,0.,0.), (0.,-6.)),
+        'pivot_180': ([], (0.,0.,0.), (-6.,0.)),
+        'pivot_blocked': (rectangle(-.1,.45,.1,.5), (0.,0.,0.), (0.,6.)),
+        'pivot_scan_loss': ([], (0.,0.,0.), (-6.,0.)),
         'open': ([], (0.,0.,0.), (5.,0.)),
         'box': (rectangle(2.,-.55,2.8,.55), (0.,0.,0.), (5.,0.)),
         'left_blocked': (rectangle(2.,-.4,2.8,2.5), (0.,0.,0.), (5.,0.)),
         'right_blocked': (rectangle(2.,-2.5,2.8,.4), (0.,0.,0.), (5.,0.)),
         'slalom': (rectangle(2.,-.7,2.5,.25)+rectangle(4.,-.1,4.5,1.0), (0.,0.,0.), (7.,0.)),
         'wide_passage': (rectangle(-1.,.8,6.,1.0)+rectangle(-1.,-1.,6.,-.8), (0.,0.,0.), (5.,0.)),
+        'too_narrow': (rectangle(-1.,.27,6.,.6)+rectangle(-1.,-.6,6.,-.27), (0.,0.,0.), (5.,0.)),
         'narrow_passage': (rectangle(-1.,.4,6.,.6)+rectangle(-1.,-.6,6.,-.4), (0.,0.,0.), (5.,0.)),
         'dead_end': (rectangle(-1.,-.8,2.,-.6)+rectangle(-1.,.6,2.,.8)+rectangle(1.8,-.8,2.,.8), (0.,0.,0.), (4.,0.)),
         'enclosed': (rectangle(-.8,-.8,.8,.8), (0.,0.,0.), (4.,0.)),
@@ -99,7 +105,7 @@ def run(name, data, duration=100., cfg=None):
     segments,pose,goal=data
     cfg=cfg or LocalCfg()
     planner=LocalPlanner(cfg)
-    nav=RoadNav(Roads(allow_direct=True))
+    nav=RoadNav(Roads(allow_direct=True), FollowCfg(turn_radius=cfg.radius))
     nav.filter.set_manual(*pose)
     nav.plan(goal)
     v,w=0.,0.
@@ -116,21 +122,22 @@ def run(name, data, duration=100., cfg=None):
             # Place the new obstacle ahead, not inside the faster robot.
             moving_obstacle = rectangle(pose[0]+2., pose[1]-.5, pose[0]+2.3, pose[1]+.5)
         segments = original_segments + (moving_obstacle if name=='moving_front' and 4.<=now<10. else [])
-        if tick%2==0 and not (name=='scan_loss' and 4.<=now<6.):
+        lost = (name=='scan_loss' and 4.<=now<6.) or (name=='pivot_scan_loss' and 1.<=now<3.)
+        if tick%2==0 and not lost:
             anchor=pose; scan_t=now
             ranges = np.full(455,np.nan) if name=='invalid_ranges' and 4.<=now<6. else raycast(pose,segments)
             space=ScanSpace(ranges,-math.pi,2*math.pi/455,.05,12.,cfg)
         local=(*relative(pose,anchor),wrap(pose[2]-anchor[2]))
         t=time.perf_counter()
         nav.filter.X[:] = pose
-        preferred_v, preferred_w, done = nav.tick(None, correct_lane=planner.mode!='avoid', strict_arrival=True)
+        preferred_v, preferred_w, done = nav.tick(None, strict_arrival=True, allow_pivot=planner.allow_route_pivot)
         local_goal = nav.follower._lookahead(pose[:2], 4.5)
         preferred = (preferred_v, preferred_w)
         final_near = (nav.follower.i == len(nav.follower.path)-2 and
                       math.dist(pose[:2], goal) <= cfg.short_reverse_m)
         odom_age = now-4. if name=='odom_loss' and 4.<=now<6. else 0.
         d=planner.decide(space,local,relative(local_goal,anchor),now,now-scan_t,v,w,odom_age,pose,preferred,short_reverse_allowed=final_near)
-        if abs(d.v)>.01: blocked_since=None
+        if d.moving: blocked_since=None
         elif blocked_since is None: blocked_since=now
         times.append((time.perf_counter()-t)*1000)
         states[d.state]+=1
@@ -141,14 +148,18 @@ def run(name, data, duration=100., cfg=None):
         xx=.29+front*np.cos(angles); yy=front*np.sin(angles)
         guard=np.any(np.isfinite(front)&(xx>cfg.front)&(xx<cfg.front+.5)&(abs(yy)<cfg.half_width+cfg.lateral_margin))
         target_v,target_w=d.v,d.w
-        if guard and target_v>0: target_v=target_w=0.
+        if guard and target_v>=0: target_v=target_w=0.
         old_v=v
         v += np.clip(target_v-v,-.35*.1,.35*.1)
         # Curvature-preserving motor controller; stop before changing gear.
         k=target_w/target_v if abs(target_v)>1e-8 else (w/old_v if abs(old_v)>.01 else 0.)
-        w=v*k
+        pivot = target_v == 0. and old_v == 0.
+        w = w + float(np.clip(target_w-w, -.5, .5)) if pivot else v*k
         for _ in range(5):
-            pose=advance(pose,v*.02,k)
+            if pivot:
+                pose = (pose[0], pose[1], wrap(pose[2]+w*.02))
+            else:
+                pose=advance(pose,v*.02,k)
             if collision(pose,segments,cfg): collided=True; break
         reverse+=max(0.,-v)*.1
         trace.append([round(now,2),*pose,v,w,d.state])
@@ -160,6 +171,7 @@ def run(name, data, duration=100., cfg=None):
     return {'name':name,'outcome':outcome,'reached':reached,'collision':collided,'end_distance':round(math.dist(pose[:2],goal),3),
             'reverse_m':round(reverse,3),'sim_seconds':round(now,1),'states':dict(states),
             'plan_ms_p95':round(float(np.percentile(times,95)),2),'plan_ms_max':round(max(times),2),
+            'body':[cfg.front,cfg.rear,cfg.half_width],
             'trace':trace,'geometry':original_segments,'start':data[1],'goal':goal,
             'snapshots':snapshots if name=='moving_front' else None}
 
@@ -187,12 +199,20 @@ def svg(result,data,path):
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--output',default='/tmp/avoidance');parser.add_argument('--case',default='all');parser.add_argument('--duration',type=float,default=100.)
     parser.add_argument('--stress',type=int,default=0);parser.add_argument('--check',action='store_true')
+    parser.add_argument('--config', type=Path, help='Use nav_node body dimensions and turn radius from atsd.yaml')
     args=parser.parse_args();out=Path(args.output);out.mkdir(parents=True,exist_ok=True)
+    cfg = LocalCfg()
+    if args.config:
+        import yaml
+        params = yaml.safe_load(args.config.read_text())['nav_node']['ros__parameters']
+        cfg = LocalCfg(front=params['robot_front_m'], rear=params['robot_rear_m'],
+                       half_width=params['robot_half_width_m'], margin=params['obstacle_margin_m'],
+                       radius=params['turn_radius_m'])
     results=[]; full_results=[]
     cases=stress_scenarios(args.stress) if args.stress else scenarios()
     for name,data in cases.items():
         if args.case!='all' and name!=args.case:continue
-        result=run(name,data,args.duration)
+        result=run(name,data,args.duration,cfg)
         svg(result,data,out/f'{name}.svg')
         (out/f'{name}.json').write_text(json.dumps(result))
         full_results.append(result.copy())
@@ -204,7 +224,11 @@ def main():
     if args.check:
         for r in results:
             assert not r['collision'], r
-            expected='blocked_timeout' if r['name'] in ('narrow_passage','enclosed','rear_blocked') else 'arrived'
+            expected='blocked_timeout' if r['name'] in ('too_narrow','enclosed','rear_blocked','pivot_blocked') else 'arrived'
             assert r['outcome']==expected, r
+            if r['name'].startswith('pivot_'):
+                assert ('pivot' in r['states']) == r['reached'], r
+            if r['name']=='pivot_scan_loss':
+                assert 'stale_scan' in r['states'], r
 
 if __name__=='__main__':main()

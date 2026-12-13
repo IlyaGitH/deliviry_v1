@@ -102,7 +102,7 @@ def test_stall_latches_and_never_starts_blind_reverse():
     assert command(p,space(),now=16.,preferred=(.25,0.)).v>0
 
 
-def test_reverse_distance_limit_and_no_pivot():
+def test_reverse_distance_limit_at_front_wall():
     cfg=LocalCfg(budget_s=2.,max_nodes=80)
     p=LocalPlanner(cfg)
     wall=space(rectangle(.9,-1.,1.,1.))
@@ -203,9 +203,10 @@ def test_real_packet_raster_in_empty_space_never_interrupts_motion(spacing):
         assert decision.v == .25
 
 
-def test_nearby_rear_goal_preferred_over_clear_forward_turn():
+@pytest.mark.parametrize('preferred', [(.25, .5), (0., .5)])
+def test_nearby_rear_goal_preferred_over_clear_forward_turn(preferred):
     cfg = LocalCfg(radius=.5)
-    d = command(LocalPlanner(cfg), space(cfg=cfg), goal=(-1., .2), preferred=(.25, .5))
+    d = command(LocalPlanner(cfg), space(cfg=cfg), goal=(-1., .2), preferred=preferred)
     assert d.v == -.15 and d.w < 0 and abs(d.w/d.v) <= 2.
 
 
@@ -296,3 +297,64 @@ def test_rejoin_preview_does_not_accept_wall_beyond_immediate_correction():
     result = command(planner, scan, pose=(0., 0., .15), preferred=(.25, -.05))
     assert result.state != 'following'
     assert planner.avoid_started == 1.
+
+
+@pytest.mark.parametrize('rate', [.5, -.5])
+def test_pivot_requires_stop_and_allows_continued_rotation_only_in_same_direction(rate):
+    p = LocalPlanner()
+    scan = space()
+    request = dict(preferred=(0., rate), goal=(0., 4.))
+    assert command(p, scan, measured_v=.1, **request).state == 'gear_stop'
+    for w in (0., rate):
+        d = command(p, scan, measured_w=w, **request)
+        assert (d.v, d.w, d.state) == (0., rate, 'pivot')
+    assert command(p, scan, measured_w=-rate, **request).state == 'gear_stop'
+    assert command(p, scan, measured_w=rate, preferred=(.5, 0.)).state == 'gear_stop'
+
+
+@pytest.mark.parametrize('obstacle', [
+    (-.1, .6, .1, .7), (-.1, -.7, .1, -.6), (-.7, -.1, -.6, .1),
+    (1., -.1, 1.1, .1),  # outside rotation disk, inside VEX front guard
+])
+def test_pivot_checks_offset_body_and_rechecks_when_obstacle_appears(obstacle):
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5)
+    p = LocalPlanner(cfg)
+    request = dict(preferred=(0., .5), goal=(0., 4.))
+    assert command(p, space(cfg=cfg), **request).state == 'pivot'
+    scan = space(rectangle(*obstacle), cfg)
+    assert scan.clear([(0., 0., 0.)])
+    d = command(p, scan, now=10.1, measured_w=.5, **request)
+    assert not d.moving and d.state in ('pivot_blocked', 'braking_blocked')
+    assert not command(p, scan, now=10.2, **request).moving
+
+
+def test_pivot_requires_full_scan_including_individual_rays_and_sensor_range():
+    cfg = LocalCfg()
+    ranges = np.full(455, np.inf)
+    for value in (np.nan, -np.inf, .3):
+        ranges[121] = value
+        assert not space(ranges=ranges).pivot_clear((0., 0., 0.))
+    for n, limit in ((454, 12.), (455, .8)):
+        scan = ScanSpace(np.full(n, np.inf), -math.pi, 2*math.pi/455, .05, limit, cfg)
+        assert not scan.pivot_clear((0., 0., 0.))
+
+
+def test_pivot_stall_and_progress_with_fresh_scans():
+    p = LocalPlanner()
+    request = dict(preferred=(0., .5), goal=(0., 4.))
+    for now in range(10, 16):
+        d = command(p, space(), now=now, world_pose=(0., 0., now*.5), **request)
+        assert d.state == 'pivot'
+    d = command(p, space(), now=19., world_pose=(0., 0., 7.5), **request)
+    assert not d.moving and d.state == 'stalled'
+
+
+@pytest.mark.parametrize('name', ['pivot_left', 'pivot_right', 'pivot_180', 'pivot_scan_loss'])
+def test_closed_loop_pivot_with_installed_dimensions(name):
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5)
+    result = run(name, scenarios()[name], 40., cfg)
+    assert result['reached'] and not result['collision'] and result['reverse_m'] == 0.
+    turns = [t for t in result['trace'] if t[-1] == 'pivot']
+    assert turns and all(x == y == v == 0. and 0. < abs(w) <= .5 for _, x, y, _, v, w, _ in turns)
+    if name == 'pivot_scan_loss':
+        assert any(t[-1] == 'stale_scan' and t[4] == t[5] == 0. for t in result['trace'])

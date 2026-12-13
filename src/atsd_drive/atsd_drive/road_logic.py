@@ -336,8 +336,8 @@ class FollowCfg:
     junction_m: float = 4.0     # у перекрёстка разметке не верим, рулим по маршруту
     arrive_m: float = 0.3       # до точки вдоль дороги, м
     lane_align_deg: float = 30.0
-    turn_deg: float = 60.0      # дальше — медленная дуга
-    turn_radius: float = 1.0    # минимум радиуса, оба борта движутся вперёд
+    turn_deg: float = 60.0      # порог начала разворота на месте
+    turn_radius: float = 1.0    # минимальный радиус при движении
     turn_speed: float = 0.25
     creep_v: float = 0.3        # курса нет и разметки нет: медленно прямо, пока GPS не даст курс
 
@@ -387,7 +387,7 @@ class Follower:
             i += 1
         return np.asarray(self.path[-1])
 
-    def step(self, pose, yaw_known, lane, strict_arrival=False):
+    def step(self, pose, yaw_known, lane, strict_arrival=False, allow_pivot=True):
         """pose (x, y, курс), lane — словарь от камеры или None. -> (v, w, приехал?)."""
         c = self.cfg
         p = pose[:2]
@@ -418,17 +418,25 @@ class Follower:
             yt = lane['offset'] + math.tan(lane['angle']) * L
             k = 2 * yt / (L * L + yt * yt)
         elif yaw_known:
-            self.mode = 'route'
+            aligning = allow_pivot and self.mode == 'pivot'
             tx, ty = self._lookahead(p, c.route_look) - np.asarray(p)
             cs, sn = math.cos(pose[2]), math.sin(pose[2])
             xr, yr = cs * tx + sn * ty, -sn * tx + cs * ty
             ang = math.atan2(yr, xr)
-            if abs(ang) > math.radians(c.turn_deg):
-                self.mode = 'arc'
-                v = min(c.turn_speed, c.v_max, c.w_max * c.turn_radius)
-                w = math.copysign(v / c.turn_radius, ang)
-                self.w_prev = w
-                return v, w, False
+            # Finish aligning before driving. Do not feed pivot rate into arc smoothing.
+            if abs(ang) > math.radians(5. if aligning else c.turn_deg):
+                # While skirting an obstacle the near route point may be behind
+                # the obstacle. Keep the checked arc/rejoin preview in control.
+                if not allow_pivot or self.mode == 'arc':
+                    self.mode = 'arc'
+                    v = min(c.turn_speed, c.v_max, c.w_max * c.turn_radius)
+                    self.w_prev = math.copysign(v / c.turn_radius, ang)
+                    return v, self.w_prev, False
+                self.mode = 'pivot'
+                self.w_prev = 0.
+                rate = min(c.w_max, c.turn_speed / c.turn_radius, 2 * abs(ang))
+                return 0., math.copysign(rate, ang), False
+            self.mode = 'route'
             k = 2 * yr / (xr * xr + yr * yr)
         else:
             self.mode = 'creep'
@@ -491,7 +499,7 @@ class RoadNav:
         if self.filter.gnss == 'ok' and speed > 0.3 and not turning:
             self.filter.heading(yaw, max(math.radians(3), 0.05 / speed))
 
-    def tick(self, lane, correct_lane=True, strict_arrival=False):
+    def tick(self, lane, correct_lane=True, strict_arrival=False, allow_pivot=True):
         """10 раз в секунду: -> (v, w, приехал?)."""
         f = self.filter
         if not self.active or not f.ready:
@@ -503,7 +511,8 @@ class RoadNav:
             self.last_lane, self.lane_age = lane, 0
         elif self.lane_age < 5:  # разметка пропала на миг (блик, пешеход) — держим последнюю, до 0,5 с
             lane, self.lane_age = self.last_lane, self.lane_age + 1
-        v, w, done = self.follower.step(f.X, f.yaw_known, lane, strict_arrival=strict_arrival)
+        v, w, done = self.follower.step(f.X, f.yaw_known, lane, strict_arrival=strict_arrival,
+                                        allow_pivot=allow_pivot)
         if correct_lane and fresh and not f.manual and self.follower.mode == 'lane' and f.yaw_known:
             # разметка точнее GPS поперёк дороги и по курсу: робот на оси полосы, полоса вдоль дороги
             p0, bearing = self.follower.segment()

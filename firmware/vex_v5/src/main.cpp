@@ -12,7 +12,7 @@ using namespace vex;
 
 namespace atsd {
 
-#define FW_VERSION "3.0.9"
+#define FW_VERSION "3.0.10"
 
 #define ATSD_USE_STDIO 0  // 1, если в SDK нет vexSerialReadChar
 
@@ -393,6 +393,10 @@ static void applyDrive(double vT, double wT, double dt) {
   const double oldV = vOut, oldW = wOut;
   if (ms.st == MS_TO_PICKUP || ms.st == MS_TO_DROP || ms.st == MS_RETURN) checkedArc = true;
   else if (fabs(vT) > 1.0 || fabs(wT) > 0.01) checkedArc = false;
+  // Brake in the current mode first. Never blend a checked pivot and an arc.
+  if (checkedArc && ((vT == 0 && oldV != 0) || (vT != 0 && oldV == 0 && oldW != 0))) {
+    vT = wT = 0;
+  }
   bool speedingUp = fabs(vT) > fabs(vOut) && vT * vOut >= 0;
   double a = speedingUp ? cfg::ACCEL : cfg::DECEL;
   vOut += clampd(vT - vOut, -a * dt, a * dt);
@@ -401,7 +405,8 @@ static void applyDrive(double vT, double wT, double dt) {
   bool idle = fabs(vT) < 1.0 && fabs(wT) < 0.01 && fabs(vOut) < 4.0 && fabs(wOut) < 0.03;
   if (idle) { vOut = 0; wOut = 0; checkedArc = false; stopAll(); return; }
 
-  if (checkedArc) wOut = travelArcOutput(vT, wT, oldV, oldW, vOut);
+  // With both linear speeds zero keep the angular ramp, including a pivot stop.
+  if (checkedArc && (vT != 0 || oldV != 0)) wOut = travelArcOutput(vT, wT, oldV, oldW, vOut);
   double vl = vOut - wOut * cfg::TRACK_EFF_MM * 0.5;
   double vr = vOut + wOut * cfg::TRACK_EFF_MM * 0.5;
   double rl = vl * RPM_PER_MM_S, rr = vr * RPM_PER_MM_S;
@@ -585,6 +590,7 @@ static void travelTick(double& v, double& w) {
 
   v = clampd(nav.v, -cfg::V_BACKUP, vLim);
   w = clampd(nav.w, -cfg::W_MAX, cfg::W_MAX);
+  if (nav.v == 0) w *= vLim / cfg::V_CRUISE;
   // Сохранять радиус дуги при ограничении скорости; препятствие останавливает оба движения.
   constrainTravelArc(nav.v, v, w, obstBlock);
 }

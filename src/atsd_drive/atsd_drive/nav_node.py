@@ -268,7 +268,8 @@ class NavNode(Node):
         # A single edge gives no measured lane width; keep it diagnostic only.
         trusted_lane = lane is not None and lane.get('lines', 0) >= 2
         v, w, done = self.nav.tick(lane if trusted_lane else None,
-                                  correct_lane=not detouring and trusted_lane, strict_arrival=True)
+                                  correct_lane=not detouring and trusted_lane,
+                                  strict_arrival=True, allow_pivot=self.local.allow_route_pivot)
         if done:
             self.finish(True)
             return
@@ -292,13 +293,12 @@ class NavNode(Node):
                                          preferred=(v, w), short_reverse_allowed=final_near)
         # Planning consumes time too: do not freshly stamp an expired observation.
         checked_now = time.monotonic()
-        if decision.v and (checked_now-self.scan_t > self.local.cfg.scan_timeout or
-                           checked_now-self.odom_t > self.local.cfg.odom_timeout):
+        if decision.moving and (checked_now-self.scan_t > self.local.cfg.scan_timeout or
+                                checked_now-self.odom_t > self.local.cfg.odom_timeout):
             decision = Decision(state='stale_after_planning')
             self.local.command = (0., 0.)
         self.avoidance = decision
-        moving = abs(decision.v) > 0.01
-        if moving:
+        if decision.moving:
             self.blocked_since = None
         elif self.blocked_since is None:
             self.blocked_since = now

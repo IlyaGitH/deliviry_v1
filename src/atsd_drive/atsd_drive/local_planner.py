@@ -1,4 +1,4 @@
-"""Bounded local arc search in observed lidar free space; no GPS or ROS dependency.
+"""Checked pivots and bounded local arc search in observed lidar free space; no GPS or ROS dependency.
 Positive infinity means free to range_max; NaN and missing sectors remain unknown. This is local
 avoidance, not global road replanning or a guarantee against unobserved hazards.
 """
@@ -81,6 +81,7 @@ class ScanSpace:
         dx, dy = x - lx, y - ly
         angles = np.arctan2(dy, dx) - lyaw
         values = np.asarray(ranges, dtype=float)
+        self.pivot_returns = None
         self.free = np.zeros((self.n, self.n), dtype=bool)
         if (values.ndim != 1 or len(values) < 3 or
                 not all(math.isfinite(z) for z in (angle_min, angle_increment, range_min, range_max, *laser)) or
@@ -88,6 +89,13 @@ class ScanSpace:
             return
         # Use periodic indexing only for a genuinely full revolution.
         full = len(values) * angle_increment >= 2 * math.pi - 1.5 * angle_increment
+        # Keep individual rays for rotation. A single narrow obstacle or missing
+        # ray may lie between raster cell centres.
+        if (abs(len(values)*angle_increment - 2*math.pi) < .5*angle_increment and
+                np.all(np.isposinf(values) | ((values >= range_min) & (values <= range_max)))):
+            a = angle_min + lyaw + np.arange(len(values))*angle_increment
+            r = np.minimum(values, range_max)
+            self.pivot_returns = (lx, ly, lx + r*np.cos(a), ly + r*np.sin(a))
         relative = (angles - angle_min) % (2 * math.pi)
         index = np.rint(relative / angle_increment).astype(int)
         valid_index = np.ones_like(index, bool) if full else index < len(values)
@@ -113,15 +121,19 @@ class ScanSpace:
         gx = np.arange(cfg.front, cfg.front+.60, .05)
         gy = np.linspace(-cfg.half_width-cfg.lateral_margin, cfg.half_width+cfg.lateral_margin,
                          int(math.ceil(2*(cfg.half_width+cfg.lateral_margin)/.05))+1)
+        self.front_guard = np.array(np.meshgrid(np.arange(cfg.front, cfg.front+.55, .1), gy)).reshape(2, -1).T
         self.plan_foot_forward = np.concatenate((self.plan_foot, np.array(np.meshgrid(gx,gy)).reshape(2,-1).T))
 
     def clear(self, poses, planning=False, forward=False):
         if not hasattr(self, 'foot'):
             return False
-        poses = np.asarray(poses).reshape(-1, 3)
         foot = self.foot
         if planning:
             foot = self.plan_foot_forward if forward else self.plan_foot
+        return self._clear_points(poses, foot)
+
+    def _clear_points(self, poses, foot):
+        poses = np.asarray(poses).reshape(-1, 3)
         cs, sn = np.cos(poses[:, 2:3]), np.sin(poses[:, 2:3])
         x = poses[:, 0:1] + cs * foot[:, 0] - sn * foot[:, 1]
         y = poses[:, 1:2] + sn * foot[:, 0] + cs * foot[:, 1]
@@ -131,15 +143,27 @@ class ScanSpace:
             return False
         return bool(self.free[iy, ix].all())
 
+    def pivot_clear(self, pose, drift=0.):
+        """The padded corner disk covers every angle, including braking after link loss."""
+        if self.pivot_returns is None:
+            return False
+        c = self.cfg
+        radius = math.hypot(max(c.front, c.rear)+c.margin, c.half_width+c.lateral_margin) + drift
+        x, y = pose[:2]
+        lx, ly, rx, ry = self.pivot_returns
+        # With the laser inside the disk every ray must leave it before its
+        # first return (or range_max). Check raster occlusions and blind cells too.
+        if (math.hypot(x-lx, y-ly) >= radius or
+                np.any(np.hypot(rx-x, ry-y) <= radius+c.resolution)):
+            return False
+        axis = (np.arange(self.n) - self.n // 2) * c.resolution
+        if max(abs(x), abs(y)) + radius > axis[-1]:
+            return False
+        disk = (axis[None, :]-x)**2 + (axis[:, None]-y)**2 <= (radius+c.resolution/2)**2
+        return bool(self.free[disk].all())
+
     def front_clear(self, pose):
-        x = np.arange(self.cfg.front, self.cfg.front+.55, .1)
-        half = self.cfg.half_width+self.cfg.lateral_margin
-        y = np.linspace(-half, half, int(math.ceil(2*half/.05))+1)
-        xx, yy = np.meshgrid(x, y)
-        cs, sn = math.cos(pose[2]), math.sin(pose[2])
-        ix = np.rint((pose[0]+cs*xx-sn*yy)/self.cfg.resolution).astype(int)+self.n//2
-        iy = np.rint((pose[1]+sn*xx+cs*yy)/self.cfg.resolution).astype(int)+self.n//2
-        return bool(np.all((ix>=0)&(iy>=0)&(ix<self.n)&(iy<self.n)) and self.free[iy,ix].all())
+        return hasattr(self, 'front_guard') and self._clear_points([pose], self.front_guard)
 
     def arc(self, pose, distance, curvature, planning=False):
         # Sample rotational sweep as well as translation (corner travels farther).
@@ -155,9 +179,8 @@ class ScanSpace:
             if distance > 0:
                 # Brain vetoes forward motion when its current front corridor is blocked.
                 # Check at each intermediate pose too; reversing remains available.
-                for p in samples:
-                    if not self.front_clear(p):
-                        return None
+                if not self._clear_points(samples, self.front_guard):
+                    return None
         return samples[-1]
 
 
@@ -168,6 +191,10 @@ class Decision:
     state: str = 'waiting_scan'
     nodes: int = 0
     path: tuple = ()
+
+    @property
+    def moving(self):
+        return self.v != 0. or self.w != 0.
 
 
 class LocalPlanner:
@@ -188,6 +215,12 @@ class LocalPlanner:
         self.commit = None
         self.avoid_started = None
         self.follow_anchor = None
+
+    @property
+    def allow_route_pivot(self):
+        # A detour ends after sustained progress on the road. A single clear
+        # arc beside an obstacle is too early to turn back toward the road.
+        return self.mode != 'avoid' and not self.history
 
     def _key(self, p):
         return (round(p[0]/.2), round(p[1]/.2), round(wrap(p[2])/(math.pi/12)))
@@ -238,11 +271,11 @@ class LocalPlanner:
         moved = math.dist(world[:2], self.motion_anchor[:2])
         if moved > .08 or abs(wrap(world[2]-self.motion_anchor[2])) > .1:
             self.motion_anchor, self.motion_time = world, now
-        elif abs(self.command[0]) > .01 and now-self.motion_time > c.stall_s:
+        elif any(self.command) and now-self.motion_time > c.stall_s:
             self.stalled = True
             self.command = (0., 0.)
             return Decision(state='stalled')
-        elif abs(self.command[0]) < .01:
+        elif not any(self.command):
             self.motion_time = now
         if self.last_pose is not None and self.gear < 0:
             self.reverse_distance += math.dist(world[:2], self.last_pose[:2])
@@ -250,7 +283,9 @@ class LocalPlanner:
         # Check swept braking footprint before authorizing any new acceleration.
         stop_d = abs(measured_v) * (scan_age+c.latency) + measured_v**2/(2*c.deceleration)
         curvature = measured_w/measured_v if abs(measured_v) > .02 else 0.
-        if space.arc(pose, math.copysign(stop_d, measured_v), curvature) is None:
+        rotating = abs(measured_v) <= .02 and abs(measured_w) > .05
+        if ((rotating and not space.pivot_clear(pose, stop_d)) or
+                space.arc(pose, math.copysign(stop_d, measured_v), curvature) is None):
             self.command = (0., 0.)
             return Decision(state='braking_blocked')
         if math.dist(pose[:2], goal) < .25:
@@ -280,6 +315,19 @@ class LocalPlanner:
         # Normal road/lane following can pass through if its complete near-term sweep is known free.
         if preferred is not None:
             v, w = preferred
+            if v == 0. and w != 0. and not attempt_expired:
+                self.command = (0., 0.)
+                # A continuing pivot already passed the disk check above.
+                if (not math.isfinite(w) or not space.front_clear(pose) or
+                        (not rotating and not space.pivot_clear(pose, stop_d))):
+                    return Decision(state='pivot_blocked')
+                self.commit = None
+                self.follow_anchor = None
+                if abs(measured_v) > .02 or (abs(measured_w) > .05 and measured_w*w < 0):
+                    return Decision(state='gear_stop')
+                self.gear = 0
+                self.command = (0., w)
+                return Decision(0., w, 'pivot')
             if v > 0:
                 v = min(v, c.cruise_speed)
                 k = preferred[1]/preferred[0]
@@ -325,6 +373,13 @@ class LocalPlanner:
                     return self._command(speed, speed*k, measured_v, measured_w, 'avoid', 0, ())
             self.commit = None
         start = tuple(pose)
+        rotation = world[2]-start[2]
+        cs, sn = math.cos(rotation), math.sin(rotation)
+
+        def world_xy(point):
+            dx, dy = point[0]-start[0], point[1]-start[1]
+            return (world[0]+cs*dx-sn*dy, world[1]+sn*dx+cs*dy)
+
         initial_h = math.dist(start[:2], goal)
         heap = [(initial_h, 0, start, 0., None, ())]
         costs = {self._key(start): 0.}
@@ -340,12 +395,7 @@ class LocalPlanner:
             distance_goal = math.dist(p[:2], goal)
             if first is not None:
                 # Revisited endpoints are discouraged so a dead end can lead to backing out.
-                # History is world based, converted to scan-frame distances using relative displacement.
-                displacement = np.array(p[:2])-np.array(start[:2])
-                rotation = world[2]-start[2]
-                endpoint_world = np.array(world[:2]) + np.array([
-                    math.cos(rotation)*displacement[0]-math.sin(rotation)*displacement[1],
-                    math.sin(rotation)*displacement[0]+math.cos(rotation)*displacement[1]])
+                endpoint_world = world_xy(p)
                 visits = sum(max(0., 1.-math.dist(endpoint_world, q)/.7) for q in self.history)
                 score = distance_goal + .12*cost + 1.2*visits
                 if score < best_score:
@@ -358,6 +408,12 @@ class LocalPlanner:
                     q = space.arc(p, direction*c.step, k, planning=True)
                     if q is None:
                         continue
+                    # Do not undo the last reverse manoeuvre in a dead end.
+                    # Normal rejoining above is still allowed on a clear route.
+                    if first is None and self.gear < 0 and reverse_ok and direction > 0:
+                        endpoint = world_xy(q)
+                        if any(math.dist(endpoint, h) < .20 for h in self.history):
+                            continue
                     new_cost = cost + c.step*(1. if direction > 0 else 1.35)
                     if path and direction != path[-1][3]:
                         new_cost += .5

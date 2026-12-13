@@ -191,15 +191,17 @@ def test_manual_pose_dominates_gps_wifi_and_old_spoof_state():
     assert np.allclose(f.X, [-5000, 9000, -2])
 
 
-def test_turn_and_lane_commands_keep_both_sides_forward():
+def test_large_heading_error_pivots_and_lane_steering_stays_on_arc():
     from atsd_drive.road_logic import Follower, FollowCfg
     cfg = FollowCfg(turn_radius=1., turn_speed=.25)
     for goal in [(0, 10), (-10, 0), (0, -10)]:
         follower = Follower(cfg)
         follower.start([(0, 0), goal])
         v, w, done = follower.step((0, 0, 0), True, None)
-        assert v > 0 and not done
-        assert abs(w) <= v / cfg.turn_radius
+        assert v == 0 and not done and follower.mode == 'pivot'
+        assert w == math.copysign(.25, goal[1])
+        v, w, _ = follower.step((0, 0, 0), True, None, allow_pivot=False)
+        assert v > 0 and abs(w) <= v / cfg.turn_radius
         assert v - abs(w) * .430 / 2 > 0
     # Abrupt lane change/deceleration must not leave a high smoothed angular speed.
     follower = Follower(cfg)
@@ -209,7 +211,7 @@ def test_turn_and_lane_commands_keep_both_sides_forward():
     assert abs(w) <= v / cfg.turn_radius
 
 
-def test_arc_reaches_goal_initially_behind_robot():
+def test_pivot_reaches_goal_initially_behind_robot():
     nav = RoadNav(Roads(allow_direct=True))
     nav.filter.set_manual(0, 0, 0)
     nav.plan((-10, 0))
@@ -217,7 +219,11 @@ def test_arc_reaches_goal_initially_behind_robot():
         v, w, done = nav.tick(None)
         if done:
             break
-        assert v > 0 and abs(w) <= v / nav.follower.cfg.turn_radius + 1e-8
+        if v:
+            assert v > 0 and abs(w) <= v / nav.follower.cfg.turn_radius + 1e-8
+        else:
+            assert w > 0 and nav.follower.mode == 'pivot'
+            assert math.hypot(*nav.filter.X[:2]) == 0
         nav.filter.predict(v * .1, w * .1)
     assert done
     assert math.dist(nav.filter.X[:2], (-10, 0)) < .5

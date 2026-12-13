@@ -79,12 +79,13 @@ def test_tick_requires_lidar_and_stops_after_scan_loss(adapter):
     assert node.avoidance.state=='stale_scan'
 
 
-def test_expired_during_search_is_not_published_as_fresh_motion(adapter):
+@pytest.mark.parametrize('command', [Decision(.25,0.,'avoid'), Decision(0.,-.5,'pivot')])
+def test_expired_during_search_is_not_published_as_fresh_motion(adapter,command):
     _,node,clock=adapter
     node.on_scan(scan())
     def slow_search(*a,**kw):
         clock[0]=10.+max(node.local.cfg.scan_timeout,node.local.cfg.odom_timeout)+.01
-        return Decision(.25,0.,'avoid')
+        return command
     node.local.decide=slow_search
     node.tick()
     node.publish_command.assert_called_with(0.,0.)
@@ -186,3 +187,18 @@ def test_local_mode_starts_without_satellite_subscriptions_and_uses_manual_pose(
         node.on_odom(NS(pose=NS(pose=NS(position=NS(x=x,y=0.),orientation=q)),
                         twist=NS(twist=NS(linear=NS(x=.5),angular=NS(z=0.)))))
     assert np.allclose(node.nav.filter.X[:2], [13.,-4.])
+
+
+def test_pivot_is_checked_motion_and_stops_on_scan_loss(adapter):
+    _, node, clock = adapter
+    node.nav.plan((0., -6.))
+    node.blocked_since = -25.
+    node.on_scan(scan())
+    node.tick()
+    assert node.blocked_since is None and node.avoidance.state == 'pivot'
+    node.publish_command.assert_called_with(0., -.25)
+    clock[0] += 1.
+    node.odom_t = clock[0]
+    node.tick()
+    node.publish_command.assert_called_with(0., 0.)
+    assert node.avoidance.state == 'stale_scan'
