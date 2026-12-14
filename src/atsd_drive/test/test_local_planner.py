@@ -161,7 +161,11 @@ def test_closed_loop_escape_scenarios(name):
     if name=='dead_end':
         assert result['reverse_m']>.5
     for t,x,y,yaw,v,w,state in result['trace']:
-        assert abs(w)<=abs(v)/cfg.radius+1e-8
+        if state == 'pivot':
+            # Brain may spend the first tick finishing its linear ramp.
+            assert v == 0. and abs(w) <= cfg.pivot_rate
+        else:
+            assert abs(w)<=abs(v)/cfg.radius+1e-8
 
 
 @pytest.mark.parametrize('name,expected', [('scan_loss','stale_scan'),('odom_loss','stale_odometry'),
@@ -358,3 +362,74 @@ def test_closed_loop_pivot_with_installed_dimensions(name):
     assert turns and all(x == y == v == 0. and 0. < abs(w) <= .5 for _, x, y, _, v, w, _ in turns)
     if name == 'pivot_scan_loss':
         assert any(t[-1] == 'stale_scan' and t[4] == t[5] == 0. for t in result['trace'])
+
+
+def test_detour_facing_backwards_uses_checked_pivot_instead_of_short_reverse():
+    p = LocalPlanner(LocalCfg(radius=.5, pivot_rate=.4))
+    p.mode = 'avoid'
+    p.history = [(0., 0.)]
+    p.reverse_distance = 1.
+    d = command(p, space(cfg=p.cfg), goal=(-3., .1), preferred=(.25, .5))
+    assert d.state == 'pivot' and d.v == 0. and d.w == .4
+    assert p.reverse_distance == 1.
+    # A new return outside the stationary footprint still blocks the rotation.
+    blocked = space(rectangle(-.1, .48, .1, .55), p.cfg)
+    d = command(p, blocked, goal=(-3., .1), measured_w=.4, now=10.1, preferred=(.25, .5))
+    assert not d.moving and d.state == 'braking_blocked'
+
+
+def test_detour_pivot_rechecks_exit_before_continuing_and_obeys_timeout():
+    p = LocalPlanner()
+    scan = space(rectangle(1.7, -.5, 2., .5))
+    d = command(p, scan, preferred=(.8, 0.))
+    assert d.state == 'pivot'
+    angle = p.pivot_yaw
+    x, y = 1.4*math.cos(angle), 1.4*math.sin(angle)
+    blocked = space(rectangle(x-.1, y-.1, x+.1, y+.1))
+    assert blocked.pivot_clear((0., 0., 0.))
+    d = command(p, blocked, now=10.1, measured_w=d.w, preferred=(.8, 0.))
+    assert d.state == 'pivot_blocked' and not d.moving and p.pivot_yaw is None
+    assert command(p, scan, now=10.2, preferred=(.8, 0.)).state == 'pivot'
+    d = command(p, scan, now=131., world_pose=(0., 0., .3), preferred=(.8, 0.))
+    assert not d.moving and d.state == 'escape_timeout'
+
+
+def test_brake_before_changing_from_cruise_to_tight_avoidance_curve():
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5)
+    scan = space(rectangle(2.2, -.4, 2.5, .4), cfg)
+    d = command(LocalPlanner(cfg), scan, measured_v=.5, preferred=(.8, 0.))
+    assert not d.moving and d.state == 'gear_stop'
+
+
+@pytest.mark.parametrize('name', ['rejoin_obstacle', 'rejoin_accel', 'rejoin_late'])
+def test_obstacle_appears_while_rejoining(name):
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5, max_nodes=22, budget_s=5.)
+    r = run(name, scenarios()[name], cfg=cfg)
+    assert r['reached'] and not r['collision']
+    added = next(i for i, walls in enumerate(r['snapshots']) if len(walls) > len(r['geometry']))
+    assert r['trace'][added-1][-1] == 'following'
+    after = r['trace'][added:]
+    assert any(t[-1] == 'avoid' for t in after)
+    assert max(abs(t[3]) for t in after) < math.radians(160)
+    if name == 'rejoin_late':
+        assert any(t[-1] == 'pivot' and t[4] == 0. and t[5] != 0. for t in after)
+
+
+def test_one_clear_scan_during_braking_cannot_restart_drive():
+    p = LocalPlanner()
+    obstacle = space(rectangle(.55, -1., .6, 1.))
+    assert command(p, obstacle, measured_v=.25).state == 'braking_blocked'
+    d = command(p, space(), now=10.1, measured_v=.18, preferred=(.8, 0.))
+    assert not d.moving and d.state == 'braking_blocked'
+    d = command(p, space(), now=10.6, measured_v=0., preferred=(.8, 0.))
+    assert d.state == 'following' and d.v > 0.
+
+
+def test_obstacle_crossing_front_guard_mid_turn_vetoes_detour_direction():
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.2, radius=.5)
+    scan = space(rectangle(.70, .70, .78, .78), cfg)
+    pose = (0., 0., 0.)
+    assert scan.pivot_clear(pose)
+    assert scan.front_clear(pose) and scan.front_clear((0., 0., math.pi/2))
+    assert not scan.turn_front_clear(pose, math.pi/2)
+    assert scan.turn_front_clear(pose, -math.pi/2)

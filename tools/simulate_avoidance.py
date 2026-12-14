@@ -65,6 +65,12 @@ def collision(pose, segments, cfg):
     return False
 
 
+# Number of following ticks since avoiding the first box, and distance to
+# the centre of a second obstacle across the robot's current heading.
+REJOIN_CASES = {'rejoin_obstacle': (0, 1.65), 'rejoin_accel': (6, 1.90),
+                'rejoin_late': (30, 1.65)}
+
+
 def scenarios():
     return {
         'pivot_left': ([], (0.,0.,0.), (0.,6.)),
@@ -86,6 +92,7 @@ def scenarios():
         'scan_loss': ([], (0.,0.,0.), (5.,0.)),
         'odom_loss': ([], (0.,0.,0.), (5.,0.)),
         'invalid_ranges': ([], (0.,0.,0.), (5.,0.)),
+        **{name: (rectangle(2.,-.55,2.8,.55), (0.,0.,0.), (10.,0.)) for name in REJOIN_CASES},
         'moving_front': ([], (0.,0.,0.), (5.,0.)),
         'rear_blocked': (rectangle(.8,-1.,1.,1.)+rectangle(-1.,-1.,-.8,1.), (0.,0.,0.), (4.,0.)),
     }
@@ -121,7 +128,15 @@ def run(name, data, duration=100., cfg=None):
         if name == 'moving_front' and now >= 4. and moving_obstacle is None:
             # Place the new obstacle ahead, not inside the faster robot.
             moving_obstacle = rectangle(pose[0]+2., pose[1]-.5, pose[0]+2.3, pose[1]+.5)
-        segments = original_segments + (moving_obstacle if name=='moving_front' and 4.<=now<10. else [])
+        if (name in REJOIN_CASES and moving_obstacle is None and tick%2 == 0
+                and states['avoid'] and trace[-1][-1] == 'following'
+                and states['following'] >= REJOIN_CASES[name][0]):
+            distance = REJOIN_CASES[name][1]
+            x = pose[0] + distance*math.cos(pose[2])
+            y = pose[1] + distance*math.sin(pose[2])
+            moving_obstacle = rectangle(x-.2, y-.5, x+.2, y+.5)
+        active = name in REJOIN_CASES or (name == 'moving_front' and 4.<=now<10.)
+        segments = original_segments + (moving_obstacle if moving_obstacle and active else [])
         lost = (name=='scan_loss' and 4.<=now<6.) or (name=='pivot_scan_loss' and 1.<=now<3.)
         if tick%2==0 and not lost:
             anchor=pose; scan_t=now
@@ -173,7 +188,7 @@ def run(name, data, duration=100., cfg=None):
             'plan_ms_p95':round(float(np.percentile(times,95)),2),'plan_ms_max':round(max(times),2),
             'body':[cfg.front,cfg.rear,cfg.half_width],
             'trace':trace,'geometry':original_segments,'start':data[1],'goal':goal,
-            'snapshots':snapshots if name=='moving_front' else None}
+            'snapshots':snapshots if name in REJOIN_CASES or name=='moving_front' else None}
 
 
 def svg(result,data,path):
@@ -207,12 +222,14 @@ def main():
         params = yaml.safe_load(args.config.read_text())['nav_node']['ros__parameters']
         cfg = LocalCfg(front=params['robot_front_m'], rear=params['robot_rear_m'],
                        half_width=params['robot_half_width_m'], margin=params['obstacle_margin_m'],
-                       radius=params['turn_radius_m'])
+                       radius=params['turn_radius_m'], pivot_rate=params['turn_speed_m_s']/params['turn_radius_m'])
     results=[]; full_results=[]
     cases=stress_scenarios(args.stress) if args.stress else scenarios()
     for name,data in cases.items():
         if args.case!='all' and name!=args.case:continue
         result=run(name,data,args.duration,cfg)
+        if args.check and name in REJOIN_CASES:
+            assert len(result['snapshots'][-1]) > len(result['geometry']), name
         svg(result,data,out/f'{name}.svg')
         (out/f'{name}.json').write_text(json.dumps(result))
         full_results.append(result.copy())

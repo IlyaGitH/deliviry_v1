@@ -70,12 +70,14 @@ class NavNode(Node):
         self.nav = RoadNav(Roads(), FollowCfg(v_max=float(p('v_max')), arrive_m=float(p('arrive_m')),
             turn_radius=max(0.3, float(p('turn_radius_m'))),
             turn_speed=max(0.05, float(p('turn_speed_m_s')))))
+        follow = self.nav.follower.cfg
         self.local = LocalPlanner(LocalCfg(
             front=float(p('robot_front_m')), rear=float(p('robot_rear_m')),
             half_width=float(p('robot_half_width_m')), margin=float(p('obstacle_margin_m')),
             short_reverse_m=float(p('short_reverse_m')),
             radius=float(p('turn_radius_m')), allow_reverse=bool(p('local_allow_reverse')),
             cruise_speed=float(p('v_max')),
+            pivot_rate=min(follow.w_max, follow.turn_speed / follow.turn_radius),
             forward_speed=float(p('avoid_speed_m_s')), reverse_speed=float(p('reverse_speed_m_s')),
             max_reverse_m=float(p('reverse_limit_m'))))
         self.laser = (float(p('laser_x')), float(p('laser_y')), math.radians(float(p('laser_yaw_deg'))))
@@ -368,10 +370,15 @@ class NavNode(Node):
     def publish_status(self):
         self.load_roads()  # граф мог поменяться в вебе — подхватываем без перезапуска
         f = self.nav.filter
-        lane_on = time.monotonic() - self.lane_t < self.lane_timeout
+        now = time.monotonic()
+        lane_on = now - self.lane_t < self.lane_timeout
+        odom_ok = (self.odom is not None and math.isfinite(self.w_odom)
+                   and 0 <= now-self.odom_t <= self.local.cfg.odom_timeout)
         self.pub_status.publish(String(data=json.dumps({
             'position_source': 'local', 'mode': self.nav.follower.mode if self.nav.active else 'idle',
             'avoidance': self.avoidance.state, 'reverse_m': round(self.local.reverse_distance, 2),
+            'command_w': round(self.avoidance.w, 3) if self.nav.active else 0.,
+            'odom_w': round(self.w_odom, 3) if odom_ok else None,
             'lane': self.lane['lines'] if lane_on and self.lane else 0,
             'manual_pose': f.manual, 'yaw_known': bool(f.yaw_known), 'ready': bool(f.ready), 'imu': self.imu_fresh(),
             # Оценка в локальной системе координат, метры.

@@ -202,3 +202,23 @@ def test_pivot_is_checked_motion_and_stops_on_scan_loss(adapter):
     node.tick()
     node.publish_command.assert_called_with(0., 0.)
     assert node.avoidance.state == 'stale_scan'
+
+
+def test_status_distinguishes_requested_pivot_from_encoder_rate(adapter):
+    import json
+    _, node, clock = adapter
+    node.load_roads = Mock()
+    node.imu_yaw = None
+    node.pub_status = Mock()
+    node.nav.plan((0., -6.))
+    node.on_scan(scan())
+    node.tick()
+    node.w_odom = -.12
+    node.publish_status()
+    status = json.loads(node.pub_status.publish.call_args.args[0].data)
+    assert (status['avoidance'], status['command_w'], status['odom_w']) == ('pivot', -.25, -.12)
+    clock[0] += 1.
+    node.tick()
+    node.publish_status()
+    status = json.loads(node.pub_status.publish.call_args.args[0].data)
+    assert status['command_w'] == 0. and status['odom_w'] is None

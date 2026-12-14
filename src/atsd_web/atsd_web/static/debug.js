@@ -113,10 +113,15 @@ function chips(t) {
   out.push(chip('режим ' + (r.mode || '—')));
   if (r.mode !== 'idle' && r.avoidance) {
     const states = { following: 'путь свободен', avoid: 'объезд по лидару', gear_stop: 'остановка перед сменой направления',
+      pivot: 'команда поворота на месте', pivot_blocked: 'поворот заблокирован по лидару',
       blocked: 'свободного манёвра нет', braking_blocked: 'препятствие на пути торможения',
       stale_scan: 'нет свежего лидара', stale_odometry: 'нет свежей одометрии', waiting_scan: 'ожидание лидара',
       stale_after_planning: 'данные устарели', stalled: 'нет движения', escape_timeout: 'объезд не найден', local_goal: 'у цели' };
-    out.push(chip(states[r.avoidance] || 'остановка планировщика', ['following', 'avoid'].includes(r.avoidance) ? 'ok' : 'warn'));
+    out.push(chip(states[r.avoidance] || 'остановка планировщика', ['following', 'avoid', 'pivot'].includes(r.avoidance) ? 'ok' : 'warn'));
+    if (r.avoidance === 'pivot' && Number.isFinite(r.command_w)) {
+      const odom = Number.isFinite(r.odom_w) ? r.odom_w.toFixed(2) + ' рад/с' : 'нет данных';
+      out.push(chip(`Pi ${r.command_w.toFixed(2)} рад/с, одометрия ${odom}`));
+    }
     if (r.reverse_m > 0) out.push(chip(`откат ${r.reverse_m.toFixed(2)} м`));
   }
   out.push(chip(`${(t.speed || 0).toFixed(2)} м/с`));
