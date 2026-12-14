@@ -71,6 +71,11 @@ REJOIN_CASES = {'rejoin_obstacle': (0, 1.65), 'rejoin_accel': (6, 1.90),
                 'rejoin_late': (30, 1.65)}
 
 
+# Positive lateral coordinates are left of the route. Both immediate
+# exits fit, but only one continues past the visible second obstacle.
+PLANT_CASES = {'plant_left': 1.25, 'plant_right': -1.25}
+
+
 def scenarios():
     return {
         'pivot_left': ([], (0.,0.,0.), (0.,6.)),
@@ -80,6 +85,8 @@ def scenarios():
         'pivot_scan_loss': ([], (0.,0.,0.), (-6.,0.)),
         'open': ([], (0.,0.,0.), (5.,0.)),
         'box': (rectangle(2.,-.55,2.8,.55), (0.,0.,0.), (5.,0.)),
+        **{name: (rectangle(2.,-.55,2.8,.55)+rectangle(2.4,y-.2,2.8,y+.2),
+                  (0.,0.,0.), (6.,0.)) for name,y in PLANT_CASES.items()},
         'left_blocked': (rectangle(2.,-.4,2.8,2.5), (0.,0.,0.), (5.,0.)),
         'right_blocked': (rectangle(2.,-2.5,2.8,.4), (0.,0.,0.), (5.,0.)),
         'slalom': (rectangle(2.,-.7,2.5,.25)+rectangle(4.,-.1,4.5,1.0), (0.,0.,0.), (7.,0.)),
@@ -230,6 +237,9 @@ def main():
         result=run(name,data,args.duration,cfg)
         if args.check and name in REJOIN_CASES:
             assert len(result['snapshots'][-1]) > len(result['geometry']), name
+        if args.check and name in PLANT_CASES:
+            crossing = next(t for t in result['trace'] if t[1] >= 2.)
+            assert crossing[2]*PLANT_CASES[name] < 0, (name, crossing)
         svg(result,data,out/f'{name}.svg')
         (out/f'{name}.json').write_text(json.dumps(result))
         full_results.append(result.copy())

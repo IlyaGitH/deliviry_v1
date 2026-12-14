@@ -433,3 +433,46 @@ def test_obstacle_crossing_front_guard_mid_turn_vetoes_detour_direction():
     assert scan.front_clear(pose) and scan.front_clear((0., 0., math.pi/2))
     assert not scan.turn_front_clear(pose, math.pi/2)
     assert scan.turn_front_clear(pose, -math.pi/2)
+
+
+@pytest.mark.parametrize('name,side', [('plant_left', -1), ('plant_right', 1)])
+def test_choose_free_corridor_before_passing_plant(name, side):
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5, max_nodes=22, budget_s=5.)
+    case = scenarios()[name]
+    scan = space(case[0], cfg)
+    # The immediate exits both fit. A fixed tie-breaker will fail one mirror.
+    for sign in (-1, 1):
+        angle = sign*math.radians(30)
+        assert scan.arc((0., 0., angle), 1.2, 0., planning=True, detour=True)
+    r = run(name, case, cfg=cfg)
+    assert r['reached'] and not r['collision']
+    assert r['trace'][0][5]*side > 0
+    passing = [t[2] for t in r['trace'] if 2. <= t[1] <= 2.8]
+    assert passing and all(y*side > .55+cfg.half_width for y in passing)
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_forward_arc_also_prefers_open_side_when_pivot_unavailable(side):
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5, max_nodes=22, budget_s=5.)
+    y = -side*1.25
+    walls = (rectangle(1.7, -.55, 2.5, .55) + rectangle(2.4, y-.2, 2.8, y+.2)
+             + rectangle(-.8, -.25, -.72, .25))
+    scan = space(walls, cfg)
+    assert not scan.pivot_clear((0., 0., 0.))
+    d = command(LocalPlanner(cfg), scan, preferred=(.8, 0.))
+    assert d.state == 'avoid' and d.v > 0 and d.w*side > 0
+
+
+def test_initial_turn_with_visible_plant_at_different_ranges_and_start_angles():
+    from itertools import product
+    cfg = LocalCfg(front=.64, rear=.26, half_width=.20, radius=.5)
+    box = rectangle(2., -.55, 2.8, .55)
+    for x, offset, width, yaw, side in product((2.3, 2.6, 3.25, 3.6), (1.15, 1.4, 1.65),
+                                               (.25, .4), (-5, 0, 5), (-1, 1)):
+        start = (0., 0., math.radians(yaw))
+        y, h = side*offset, width/2
+        ranges = raycast(start, box+rectangle(x-h, y-h, x+h, y+h))
+        assert np.any(ranges < raycast(start, box))
+        goal = relative_pose((4.5, 0., 0.), start)[:2]
+        d = command(LocalPlanner(cfg), space(cfg=cfg, ranges=ranges), goal=goal, preferred=(.8, 0.))
+        assert d.state == 'pivot' and d.w*side < 0, (x, y, width, yaw, d)

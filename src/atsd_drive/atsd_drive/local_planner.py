@@ -148,6 +148,34 @@ class ScanSpace:
             return False
         return bool(self.free[iy, ix].all())
 
+    def corridor_advantage(self, pose, goal):
+        """Extra visible depth on the left vs right of the route, in metres.
+
+        Compare parallel strips of robot width beside the blocked path. The
+        first unknown or occupied cell ends each strip. This ranks exits only,
+        never authorizes a turn or an arc through unobserved space.
+        """
+        c = self.cfg
+        dx, dy = goal[0]-pose[0], goal[1]-pose[1]
+        distance = math.hypot(dx, dy)
+        if distance < 1.2:
+            return 0.
+        cs, sn = dx/distance, dy/distance
+        step = c.resolution
+        half = math.ceil((c.half_width+c.lateral_margin+step)/step)
+        along = np.arange(.8, min(4.5, distance), step)
+        # Sample centres from one vehicle width out to 1.8 m either side.
+        across = np.arange(half, max(2*half, round(1.8/step))+half+1)*step
+        side = np.array([1., -1.])[:, None, None]*across[None, :, None]
+        ix = np.rint((pose[0]+cs*along-sn*side)/step).astype(int) + self.n//2
+        iy = np.rint((pose[1]+sn*along+cs*side)/step).astype(int) + self.n//2
+        valid = (ix >= 0) & (iy >= 0) & (ix < self.n) & (iy < self.n)
+        clear = valid & self.free[iy.clip(0, self.n-1), ix.clip(0, self.n-1)]
+        depths = np.logical_and.accumulate(clear, axis=2).sum(axis=2)*step
+        strips = np.lib.stride_tricks.sliding_window_view(depths, 2*half+1, axis=1)
+        left, right = strips.min(axis=2).mean(axis=1)
+        return float(left-right)
+
     def pivot_clear(self, pose, drift=0.):
         """The padded corner disk covers every angle, including braking after link loss."""
         if self.pivot_returns is None:
@@ -281,7 +309,7 @@ class LocalPlanner:
         self.command = (0., w)
         return Decision(0., w, 'pivot')
 
-    def _detour_turn(self, space, pose, goal, bearing, drift):
+    def _detour_turn(self, space, pose, goal, bearing, drift, advantage):
         """Choose a checked exit toward the distant route point, not the near lane."""
         if not space.front_clear(pose) or not space.pivot_clear(pose, drift):
             return None
@@ -290,14 +318,20 @@ class LocalPlanner:
         if (self.gear >= 0 and abs(bearing) < math.radians(55) and
                 space.arc(pose, 1.2, 0., planning=True) is not None):
             return None
-        for offset in (0, 30, 45, 60, 75):
-            options = {wrap(bearing+math.radians(sign*offset)) for sign in (-1, 1)}
-            for angle in sorted(options, key=lambda a: (abs(a), a)):
-                exit_pose = (pose[0], pose[1], pose[2]+angle)
-                end = space.arc(exit_pose, 1.2, 0., planning=True, detour=True)
-                if (end is not None and math.dist(end[:2], goal) < math.dist(pose[:2], goal)
-                        and space.turn_front_clear(pose, angle)):
-                    return angle if abs(angle) >= math.radians(20) else None
+        # A metre of extra visible corridor can justify up to 45 degrees
+        # of additional turn. Ignore small differences due to raster noise.
+        def rank(offset):
+            penalty = min(45., 45.*abs(advantage)) if offset*advantage < 0 else 0.
+            angle = wrap(bearing+math.radians(offset))
+            return (abs(offset)+penalty, abs(angle), angle)
+
+        for offset in sorted((0, -30, 30, -45, 45, -60, 60, -75, 75), key=rank):
+            angle = wrap(bearing+math.radians(offset))
+            exit_pose = (pose[0], pose[1], pose[2]+angle)
+            end = space.arc(exit_pose, 1.2, 0., planning=True, detour=True)
+            if (end is not None and math.dist(end[:2], goal) < math.dist(pose[:2], goal)
+                    and space.turn_front_clear(pose, angle)):
+                return angle if abs(angle) >= math.radians(20) else None
         return None
 
     def decide(self, space, pose, goal, now, scan_age, measured_v=0., measured_w=0.,
@@ -457,8 +491,21 @@ class LocalPlanner:
                     speed = c.forward_speed if direction > 0 else -c.reverse_speed
                     return self._command(speed, speed*k, measured_v, measured_w, 'avoid', 0, ())
             self.commit = None
+        bearing = math.atan2(gy, gx)
+        # Compare sides on approach, including a straight lead-in. Once
+        # we have moved sideways out of the original track, penalizing a
+        # turn back toward the obstacle would also penalize rejoining.
+        choosing_side = abs(bearing) < math.radians(30)
+        if self.history and self.mode == 'avoid':
+            heading = world[2]+bearing
+            ox, oy = self.history[0]
+            lateral = (world[1]-oy)*math.cos(heading) - (world[0]-ox)*math.sin(heading)
+            choosing_side &= abs(lateral) < c.half_width+c.lateral_margin
+        advantage = space.corridor_advantage(pose, goal) if choosing_side else 0.
+        if abs(advantage) < .10:
+            advantage = 0.
         if preferred is not None:
-            angle = self._detour_turn(space, pose, goal, math.atan2(gy, gx), stop_d)
+            angle = self._detour_turn(space, pose, goal, bearing, stop_d, advantage)
             if angle is not None:
                 self.mode = 'avoid'
                 self._record_visit(world)
@@ -511,6 +558,10 @@ class LocalPlanner:
                                for h in self.history):
                             continue
                     new_cost = cost + c.step*(1. if direction > 0 else 1.35)
+                    # If a pivot is unavailable, also prefer the open side
+                    # when choosing between otherwise similar forward arcs.
+                    if first is None and direction > 0 and k*advantage < 0:
+                        new_cost += min(c.step, .5*abs(advantage))
                     if path and direction != path[-1][3]:
                         new_cost += .5
                     key = self._key(q)
